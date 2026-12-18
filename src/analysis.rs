@@ -100,7 +100,8 @@ pub fn analyse(index: &Index, diagnostics: &[Diagnostic], target: &Target, with_
         }
     }
     collect_diagnostics(&mut analysis.blind, diagnostics, &files, &cfg_out);
-    collect_macros(&mut analysis.blind, index, &files);
+    let shown_code: &[(String, Span)] = if with_tests { &[] } else { &test_code };
+    collect_macros(&mut analysis.blind, index, &files, shown_code);
     collect_text(&mut analysis.blind, index, &files);
     analysis
 }
@@ -169,10 +170,11 @@ fn collect_diagnostics(blind: &mut BlindSpots, diagnostics: &[Diagnostic], files
 
 /// A `macro_rules!` body that names a path (`$crate::x`, `std::thread::sleep`) makes uses at each
 /// call that the index attributes to no one: rust-analyzer resolves no tokens inside the body.
-fn collect_macros(blind: &mut BlindSpots, index: &Index, files: &BTreeSet<&str>) {
+fn collect_macros(blind: &mut BlindSpots, index: &Index, files: &BTreeSet<&str>, left_out: &[(String, Span)]) {
+    let in_left_out = |file: &str, pos: Pos| left_out.iter().any(|(in_file, span)| in_file == file && span.contains(pos));
     let crate_path = Regex::new(r"(?<root>\$crate|\b[A-Za-z_][A-Za-z0-9_]*)\s*::\s*[A-Za-z_]").expect("the path pattern compiles");
     let mut naming: HashSet<&str> = HashSet::new();
-    for def in index.macros.iter().filter(|def| files.contains(def.file.as_str())) {
+    for def in index.macros.iter().filter(|def| files.contains(def.file.as_str()) && !in_left_out(&def.file, def.span.start)) {
         let body = read_span(&index.root, &def.file, def.span);
         if crate_path.is_match(&body) {
             naming.insert(def.symbol.as_str());
@@ -180,7 +182,7 @@ fn collect_macros(blind: &mut BlindSpots, index: &Index, files: &BTreeSet<&str>)
         }
     }
     for reference in index.references.iter().filter(|reference| naming.contains(reference.symbol.as_str())) {
-        if files.contains(reference.file.as_str()) {
+        if files.contains(reference.file.as_str()) && !in_left_out(&reference.file, reference.pos) {
             blind.macro_calls.push(Place { file: reference.file.clone(), line: reference.pos.line });
         }
     }
