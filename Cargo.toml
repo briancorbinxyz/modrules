@@ -1,0 +1,12 @@
+[package]
+name = "modrules"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+protobuf = "3.7.2"
+regex = "1.13.2"
+scip = "0.10.0"
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"

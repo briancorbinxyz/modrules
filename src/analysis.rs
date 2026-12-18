@@ -1,0 +1,193 @@
+//! One crate target's module graph, its uses of other crates, and what the run could not see.
+
+use crate::diagnostics::{Diagnostic, Gap};
+use crate::graph::{Evidence, Graph};
+use crate::index::{Index, Pos, Span};
+use crate::symbol::{module_path, Target};
+use regex::Regex;
+use scip::types::symbol_information::Kind;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+/// A place in the source, one-based for printing.
+#[derive(Clone, Debug)]
+pub struct Place {
+    pub file: String,
+    pub line: i32,
+}
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{}:{}", self.file, self.line + 1)
+    }
+}
+
+/// What the run could not see in one target, each with where.
+#[derive(Default)]
+pub struct BlindSpots {
+    /// `#[cfg]`'d-out regions rust-analyzer didn't analyse, by the cfg that turned them off.
+    pub cfg_out: BTreeMap<String, Vec<Place>>,
+    /// Uses rust-analyzer still resolved by path inside cfg'd-out code: seen, but not type-checked.
+    pub cfg_out_uses: usize,
+    pub not_expanded: Vec<(Place, String)>,
+    pub unresolved: Vec<(Place, String)>,
+    /// Local `macro_rules!` whose bodies name crate paths, and the calls of them.
+    pub macro_bodies: Vec<Place>,
+    pub macro_calls: Vec<Place>,
+    /// Calls through a trait (generic or `dyn`): the edge goes to the trait, never to an impl.
+    pub trait_calls: usize,
+    pub glob_imports: Vec<Place>,
+    pub includes: Vec<Place>,
+}
+
+pub struct Analysis {
+    pub target: Target,
+    pub graph: Graph,
+    /// Uses of other crates' items, as `crate_name::path::Item`, from which module.
+    pub outside: Vec<(String, String, Evidence)>,
+    pub blind: BlindSpots,
+}
+
+pub fn targets(index: &Index) -> BTreeSet<Target> {
+    index.modules.values().flatten().map(|def| def.target.clone()).collect()
+}
+
+pub fn analyse(index: &Index, diagnostics: &[Diagnostic], target: &Target) -> Analysis {
+    let files: BTreeSet<&str> = files_of(index, target);
+    let cfg_out = cfg_out_regions(index, diagnostics, &files);
+    let mut analysis = Analysis { target: target.clone(), graph: Graph::default(), outside: Vec::new(), blind: BlindSpots::default() };
+    for def in index.modules.values().flatten().filter(|def| def.target == *target) {
+        analysis.graph.add_module(&module_path(&def.module));
+    }
+    for reference in index.references.iter().filter(|reference| files.contains(reference.file.as_str())) {
+        let Some(from) = index.module_at(&reference.file, reference.pos, Some(target)) else { continue };
+        if from.target != *target || reference.to.is_module {
+            continue;
+        }
+        let in_cfg_out = cfg_out.iter().any(|(file, span)| *file == reference.file && span.contains(reference.pos));
+        let evidence = Evidence { file: reference.file.clone(), line: reference.pos.line, item: reference.to.item.clone(), cfg_out: in_cfg_out };
+        let from_path = module_path(&from.module);
+        if is_trait_method(index, &reference.symbol) {
+            analysis.blind.trait_calls += 1;
+        }
+        if in_cfg_out {
+            analysis.blind.cfg_out_uses += 1;
+        }
+        if reference.to.target == *target {
+            let to_path = module_path(&reference.to.module);
+            if to_path != from_path {
+                analysis.graph.add_edge(&from_path, &to_path, evidence);
+            }
+        } else if reference.to.target.package != target.package || reference.to.target.kind == "lib" {
+            analysis.outside.push((from_path, outside_path(reference), evidence));
+        }
+    }
+    collect_diagnostics(&mut analysis.blind, diagnostics, &files, &cfg_out);
+    collect_macros(&mut analysis.blind, index, &files);
+    collect_text(&mut analysis.blind, index, &files);
+    analysis
+}
+
+fn files_of<'a>(index: &'a Index, target: &Target) -> BTreeSet<&'a str> {
+    index
+        .modules
+        .iter()
+        .filter(|(_, defs)| defs.iter().any(|def| def.target == *target))
+        .map(|(file, _)| file.as_str())
+        .collect()
+}
+
+/// Regions rust-analyzer reports inactive and indexed nothing in. The SCIP run turns `cfg(test)`
+/// on and the diagnostics run doesn't, so a region that holds definitions was analysed after all.
+fn cfg_out_regions(index: &Index, diagnostics: &[Diagnostic], files: &BTreeSet<&str>) -> Vec<(String, Span)> {
+    let no_definitions = Vec::new();
+    diagnostics
+        .iter()
+        .filter(|diagnostic| files.contains(diagnostic.file.as_str()))
+        .filter_map(|diagnostic| match &diagnostic.gap {
+            Gap::CfgOut(reason) if reason != "test is disabled" => {
+                let definitions = index.definitions.get(&diagnostic.file).unwrap_or(&no_definitions);
+                let analysed = definitions.iter().any(|pos: &Pos| diagnostic.span.contains(*pos));
+                (!analysed).then(|| (diagnostic.file.clone(), diagnostic.span))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_trait_method(index: &Index, symbol: &str) -> bool {
+    let Some(owner_end) = symbol.rfind('#') else { return false };
+    if owner_end + 1 == symbol.len() {
+        return false;
+    }
+    let owner = &symbol[..=owner_end];
+    matches!(index.kinds.get(owner), Some(Kind::Trait)) && !owner.contains("impl#")
+}
+
+fn outside_path(reference: &crate::index::Reference) -> String {
+    let krate = reference.to.target.package.replace('-', "_");
+    let mut parts = vec![krate];
+    parts.extend(reference.to.module.iter().cloned());
+    if !reference.to.item.is_empty() {
+        parts.push(reference.to.item.clone());
+    }
+    parts.join("::")
+}
+
+fn collect_diagnostics(blind: &mut BlindSpots, diagnostics: &[Diagnostic], files: &BTreeSet<&str>, cfg_out: &[(String, Span)]) {
+    for diagnostic in diagnostics.iter().filter(|diagnostic| files.contains(diagnostic.file.as_str())) {
+        let place = Place { file: diagnostic.file.clone(), line: diagnostic.span.start.line };
+        match &diagnostic.gap {
+            Gap::CfgOut(reason) => {
+                let counted = cfg_out.iter().any(|(file, span)| *file == diagnostic.file && span.start == diagnostic.span.start);
+                if counted {
+                    blind.cfg_out.entry(reason.clone()).or_default().push(place);
+                }
+            }
+            Gap::NotExpanded(message) => blind.not_expanded.push((place, message.clone())),
+            Gap::Unresolved(message) => blind.unresolved.push((place, message.clone())),
+        }
+    }
+}
+
+/// A `macro_rules!` body that names `$crate::`, `crate::`, `super::` or `self::` makes uses at each
+/// call that the index attributes to no one: rust-analyzer resolves no tokens inside the body.
+fn collect_macros(blind: &mut BlindSpots, index: &Index, files: &BTreeSet<&str>) {
+    let crate_path = Regex::new(r"(?<root>\$crate|\bcrate|\bsuper|\bself)\s*::").expect("the path pattern compiles");
+    let mut naming: HashSet<&str> = HashSet::new();
+    for def in index.macros.iter().filter(|def| files.contains(def.file.as_str())) {
+        let body = read_span(&index.root, &def.file, def.span);
+        if crate_path.is_match(&body) {
+            naming.insert(def.symbol.as_str());
+            blind.macro_bodies.push(Place { file: def.file.clone(), line: def.span.start.line });
+        }
+    }
+    for reference in index.references.iter().filter(|reference| naming.contains(reference.symbol.as_str())) {
+        if files.contains(reference.file.as_str()) {
+            blind.macro_calls.push(Place { file: reference.file.clone(), line: reference.pos.line });
+        }
+    }
+}
+
+fn collect_text(blind: &mut BlindSpots, index: &Index, files: &BTreeSet<&str>) {
+    let glob = Regex::new(r"^\s*(?<visibility>pub(\([^)]*\))?\s+)?use\s[^;]*\*").expect("the glob pattern compiles");
+    let include = Regex::new(r"\binclude!\s*\(").expect("the include pattern compiles");
+    for file in files {
+        let text = std::fs::read_to_string(format!("{}/{file}", index.root)).unwrap_or_default();
+        for (line, content) in text.lines().enumerate() {
+            let place = || Place { file: file.to_string(), line: line as i32 };
+            if glob.is_match(content) {
+                blind.glob_imports.push(place());
+            }
+            if include.is_match(content) {
+                blind.includes.push(place());
+            }
+        }
+    }
+}
+
+fn read_span(root: &str, file: &str, span: Span) -> String {
+    let text = std::fs::read_to_string(format!("{root}/{file}")).unwrap_or_default();
+    let first = span.start.line as usize;
+    let count = (span.end.line - span.start.line) as usize + 1;
+    text.lines().skip(first).take(count).collect::<Vec<_>>().join("\n")
+}

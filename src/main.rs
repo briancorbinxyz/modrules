@@ -1,0 +1,126 @@
+//! modrules: module cycles and layer rules for a Rust crate, on fully resolved names, on stable.
+//!
+//! It runs `rust-analyzer scip` for the resolved uses and `rust-analyzer diagnostics` for what
+//! rust-analyzer could not analyse, and prints both: the findings, and the blind spots behind them.
+
+mod analysis;
+mod diagnostics;
+mod graph;
+mod index;
+mod report;
+mod rules;
+mod symbol;
+
+use anyhow::{bail, Context};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+struct Options {
+    crate_dir: PathBuf,
+    rules: Option<PathBuf>,
+    package: Option<String>,
+    target: Option<String>,
+    work: PathBuf,
+    reuse: bool,
+    rust_analyzer: String,
+    show: usize,
+}
+
+fn options() -> anyhow::Result<Options> {
+    let mut args = std::env::args().skip(1);
+    let mut options = Options {
+        crate_dir: PathBuf::from("."),
+        rules: None,
+        package: None,
+        target: None,
+        work: std::env::temp_dir().join(format!("modrules-{}", std::process::id())),
+        reuse: false,
+        rust_analyzer: std::env::var("RUST_ANALYZER").unwrap_or_else(|_| "rust-analyzer".into()),
+        show: 3,
+    };
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--rules" => options.rules = Some(value()?.into()),
+            "--package" => options.package = Some(value()?),
+            "--target" => options.target = Some(value()?),
+            "--work" => options.work = value()?.into(),
+            "--reuse" => options.reuse = true,
+            "--show" => options.show = value()?.parse()?,
+            "-h" | "--help" => {
+                println!("usage: modrules [--rules FILE] [--package P] [--target 'lib'|'bin NAME'] [--work DIR [--reuse]] [--show N] [CRATE_DIR]");
+                std::process::exit(0);
+            }
+            other if other.starts_with('-') => bail!("unknown option {other}"),
+            other => options.crate_dir = other.into(),
+        }
+    }
+    Ok(options)
+}
+
+fn rust_analyzer(options: &Options, args: &[&str], out: &Path) -> anyhow::Result<()> {
+    if options.reuse && out.exists() {
+        return Ok(());
+    }
+    let output = Command::new(&options.rust_analyzer)
+        .args(args)
+        .current_dir(&options.crate_dir)
+        .output()
+        .with_context(|| format!("running {}", options.rust_analyzer))?;
+    if args[0] == "diagnostics" {
+        std::fs::write(out, &output.stdout)?;
+        std::fs::write(out.with_extension("stderr"), &output.stderr)?;
+    } else if !output.status.success() {
+        bail!("rust-analyzer {} failed: {}", args[0], String::from_utf8_lossy(&output.stderr));
+    }
+    Ok(())
+}
+
+fn main() -> anyhow::Result<()> {
+    let options = options()?;
+    let rules = match &options.rules {
+        Some(path) => rules::Rules::read(path)?,
+        None => rules::Rules::default(),
+    };
+    std::fs::create_dir_all(&options.work)?;
+    let scip = options.work.join("index.scip");
+    let diagnostics_file = options.work.join("diagnostics.txt");
+    let started = Instant::now();
+    let scip_arg = scip.to_string_lossy().to_string();
+    std::thread::scope(|scope| -> anyhow::Result<()> {
+        let indexing = scope.spawn(|| rust_analyzer(&options, &["scip", ".", "--output", &scip_arg], &scip));
+        rust_analyzer(&options, &["diagnostics", "."], &diagnostics_file)?;
+        indexing.join().expect("the indexing thread finishes")
+    })?;
+    let analysed_in = started.elapsed();
+    let index = index::read(&scip)?;
+    let diagnostics = diagnostics::parse(&std::fs::read_to_string(&diagnostics_file)?, &index.root);
+    let package = rules.package.clone().or(options.package.clone());
+    let target = rules.target.clone().or(options.target.clone());
+    let mut broken = 0;
+    for chosen in analysis::targets(&index) {
+        if package.as_ref().is_some_and(|name| *name != chosen.package) {
+            continue;
+        }
+        let kind_and_name = format!("{} {}", chosen.kind, chosen.name);
+        let wanted = match &target {
+            Some(wanted) => *wanted == chosen.kind || *wanted == kind_and_name,
+            None => chosen.kind == "lib" || chosen.kind == "bin",
+        };
+        if !wanted {
+            continue;
+        }
+        let analysed = analysis::analyse(&index, &diagnostics, &chosen);
+        broken += report::print(&analysed, &rules, options.show);
+    }
+    println!(
+        "rust-analyzer ran in {:.1} s; the checks in {:.1} s",
+        analysed_in.as_secs_f64(),
+        (started.elapsed() - analysed_in).as_secs_f64()
+    );
+    if !options.reuse {
+        std::fs::remove_dir_all(&options.work).ok();
+    }
+    std::process::exit(if broken > 0 { 1 } else { 0 });
+}
