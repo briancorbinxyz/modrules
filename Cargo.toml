@@ -2,6 +2,11 @@
 name = "modrules"
 version = "0.1.0"
 edition = "2024"
+description = "Module cycles and layer rules for a Rust crate, on rust-analyzer's resolved names"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/briancorbinxyz/modrules"
+publish = false
+default-run = "modrules"
 
 [dependencies]
 anyhow = "1.0.105"
