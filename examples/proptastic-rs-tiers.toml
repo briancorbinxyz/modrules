@@ -1,6 +1,6 @@
 # proptastic-rs's test tiers (xtask/src/tiers/facts.rs and rules.rs), as a modrules tiers file.
 
-follow_traits = "test-impls"
+follow_traits = "none"
 e2e_targets = ["proptastic::searched", "proptastic_probes::instrumented"]
 
 [banned]

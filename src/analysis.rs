@@ -167,10 +167,10 @@ fn collect_diagnostics(blind: &mut BlindSpots, diagnostics: &[Diagnostic], files
     }
 }
 
-/// A `macro_rules!` body that names `$crate::`, `crate::`, `super::` or `self::` makes uses at each
+/// A `macro_rules!` body that names a path (`$crate::x`, `std::thread::sleep`) makes uses at each
 /// call that the index attributes to no one: rust-analyzer resolves no tokens inside the body.
 fn collect_macros(blind: &mut BlindSpots, index: &Index, files: &BTreeSet<&str>) {
-    let crate_path = Regex::new(r"(?<root>\$crate|\bcrate|\bsuper|\bself)\s*::").expect("the path pattern compiles");
+    let crate_path = Regex::new(r"(?<root>\$crate|\b[A-Za-z_][A-Za-z0-9_]*)\s*::\s*[A-Za-z_]").expect("the path pattern compiles");
     let mut naming: HashSet<&str> = HashSet::new();
     for def in index.macros.iter().filter(|def| files.contains(def.file.as_str())) {
         let body = read_span(&index.root, &def.file, def.span);

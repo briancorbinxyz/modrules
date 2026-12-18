@@ -127,7 +127,7 @@ fn print_blind(blind: &BlindSpots, show: usize) {
     let unresolved: Vec<Place> = blind.unresolved.iter().map(|(place, _)| place.clone()).collect();
     println!("  {} names, methods or types rust-analyzer could not resolve{}", unresolved.len(), at_places(&unresolved, show));
     println!(
-        "  {} macro_rules! bodies name crate paths; their {} calls make uses this run cannot see{}",
+        "  {} macro_rules! bodies name paths; their {} calls make uses this run cannot see{}",
         blind.macro_bodies.len(),
         blind.macro_calls.len(),
         at_places(&blind.macro_calls, show)
