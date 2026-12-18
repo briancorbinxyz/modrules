@@ -43,6 +43,29 @@ pub fn within(path: &str, prefix: &str) -> bool {
     path == prefix || (path.starts_with(prefix) && path[prefix.len()..].starts_with("::"))
 }
 
+/// True when an outside definition path is named by a public path: the same crate, then the
+/// public path's segments in order, with private modules allowed between them. SCIP names where
+/// an item is defined (`std::thread::functions::sleep`); people name where it is exported
+/// (`std::thread::sleep`).
+pub fn names(definition: &str, public: &str) -> bool {
+    let wanted: Vec<&str> = public.split("::").collect();
+    let mut segments = definition.split("::");
+    if segments.next() != wanted.first().copied() {
+        return false;
+    }
+    let mut rest = wanted.iter().skip(1).peekable();
+    for segment in segments {
+        match rest.peek() {
+            Some(next) if **next == segment => {
+                rest.next();
+            }
+            Some(_) => {}
+            None => return true,
+        }
+    }
+    rest.peek().is_none()
+}
+
 impl Rules {
     pub fn read(path: &std::path::Path) -> anyhow::Result<Rules> {
         Ok(toml::from_str(&std::fs::read_to_string(path)?)?)
@@ -75,7 +98,11 @@ impl Rules {
                 ));
             }
         }
-        self.forbid.iter().find(|rule| within(from, &rule.from) && within(to, &rule.to)).map(|rule| {
+        let matches = |rule: &&Forbid| {
+            let to_matches = if rule.to.starts_with("crate") { within(to, &rule.to) } else { names(to, &rule.to) };
+            within(from, &rule.from) && to_matches
+        };
+        self.forbid.iter().find(matches).map(|rule| {
             let reason = rule.reason.as_deref().map(|why| format!(": {why}")).unwrap_or_default();
             format!("{} may not use {}{reason}", rule.from, rule.to)
         })
@@ -102,6 +129,14 @@ mod tests {
     fn an_inner_layer_may_not_use_an_outer_one() {
         assert!(rules().broken("crate::domain::order", "crate::infra::db").is_some());
         assert!(rules().broken("crate::infra::db", "crate::domain").is_none());
+    }
+
+    #[test]
+    fn a_public_path_names_its_private_definition() {
+        assert!(names("std::thread::functions::sleep", "std::thread::sleep"));
+        assert!(names("std::net::tcp::TcpStream::connect", "std::net::TcpStream"));
+        assert!(!names("std::thread::functions::spawn", "std::thread::sleep"));
+        assert!(!names("tokio::time::sleep", "std::thread::sleep"));
     }
 
     #[test]

@@ -57,7 +57,24 @@ pub fn parse(symbol: &str) -> Option<Named> {
         module.push(descriptor.name.clone());
         rest.next();
     }
-    let item: Vec<String> = rest.map(|descriptor| descriptor.name.clone()).collect();
+    // `impl#[Db][Repository]save().` names `Db::save`: the impl's first type parameter is its
+    // self type, any second its trait.
+    let mut item: Vec<String> = Vec::new();
+    let mut in_impl = 0;
+    for descriptor in rest {
+        let suffix = descriptor.suffix.enum_value_or_default();
+        if descriptor.name == "impl" && suffix == Suffix::Type {
+            in_impl = 1;
+        } else if in_impl > 0 && suffix == Suffix::TypeParameter {
+            if in_impl == 1 {
+                item.push(descriptor.name.clone());
+            }
+            in_impl += 1;
+        } else {
+            in_impl = 0;
+            item.push(descriptor.name.clone());
+        }
+    }
     Some(Named {
         target: Target { package: package.name.clone(), kind, name },
         module,
@@ -92,6 +109,12 @@ mod tests {
         let named = parse("rust-analyzer cargo layered 0.1.0 lib/domain/order/").unwrap();
         assert!(named.is_module);
         assert_eq!(module_path(&named.module), "crate::domain::order");
+    }
+
+    #[test]
+    fn an_impl_method_is_named_by_its_self_type() {
+        let named = parse("rust-analyzer cargo layered 0.1.0 lib/infra/db/impl#[Db][Repository]save().").unwrap();
+        assert_eq!(named.item, "Db::save");
     }
 
     #[test]

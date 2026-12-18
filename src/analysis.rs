@@ -39,6 +39,10 @@ pub struct BlindSpots {
     pub trait_calls: usize,
     pub glob_imports: Vec<Place>,
     pub includes: Vec<Place>,
+    /// `#[path]` modules: a file that is a module of several crates is indexed for one of them.
+    pub path_modules: Vec<Place>,
+    /// Uses of this crate's own items that have no definition in the index.
+    pub undefined: Vec<Place>,
 }
 
 pub struct Analysis {
@@ -56,7 +60,7 @@ pub fn targets(index: &Index) -> BTreeSet<Target> {
 pub fn analyse(index: &Index, diagnostics: &[Diagnostic], target: &Target, with_tests: bool) -> Analysis {
     let files: BTreeSet<&str> = files_of(index, target);
     let cfg_out = cfg_out_regions(index, diagnostics, &files);
-    let test_code = test_regions(diagnostics, &files);
+    let test_code = crate::testcode::regions(index, diagnostics);
     let mut analysis = Analysis { target: target.clone(), graph: Graph::default(), outside: Vec::new(), blind: BlindSpots::default() };
     for def in index.modules.values().flatten().filter(|def| def.target == *target) {
         analysis.graph.add_module(&module_path(&def.module));
@@ -81,6 +85,9 @@ pub fn analyse(index: &Index, diagnostics: &[Diagnostic], target: &Target, with_
         }
         if in_cfg_out {
             analysis.blind.cfg_out_uses += 1;
+        }
+        if reference.to.target == *target && !index.defined.contains(&reference.symbol) {
+            analysis.blind.undefined.push(Place { file: reference.file.clone(), line: reference.pos.line });
         }
         if reference.to.target == *target {
             let to_path = module_path(&reference.to.module);
@@ -119,18 +126,6 @@ fn cfg_out_regions(index: &Index, diagnostics: &[Diagnostic], files: &BTreeSet<&
                 let analysed = definitions.iter().any(|pos: &Pos| diagnostic.span.contains(*pos));
                 (!analysed).then(|| (diagnostic.file.clone(), diagnostic.span))
             }
-            _ => None,
-        })
-        .collect()
-}
-
-/// Code under `#[cfg(test)]`: the diagnostics run turns `cfg(test)` off, so it reports it inactive.
-fn test_regions(diagnostics: &[Diagnostic], files: &BTreeSet<&str>) -> Vec<(String, Span)> {
-    diagnostics
-        .iter()
-        .filter(|diagnostic| files.contains(diagnostic.file.as_str()))
-        .filter_map(|diagnostic| match &diagnostic.gap {
-            Gap::CfgOut(reason) if reason.contains("test is disabled") => Some((diagnostic.file.clone(), diagnostic.span)),
             _ => None,
         })
         .collect()
@@ -193,6 +188,7 @@ fn collect_macros(blind: &mut BlindSpots, index: &Index, files: &BTreeSet<&str>)
 fn collect_text(blind: &mut BlindSpots, index: &Index, files: &BTreeSet<&str>) {
     let glob = Regex::new(r"^\s*(?<visibility>pub(\([^)]*\))?\s+)?use\s[^;]*\*").expect("the glob pattern compiles");
     let include = Regex::new(r"\binclude!\s*\(").expect("the include pattern compiles");
+    let path_attribute = Regex::new(r"#\[\s*path\s*=").expect("the path pattern compiles");
     for file in files {
         let text = std::fs::read_to_string(format!("{}/{file}", index.root)).unwrap_or_default();
         for (line, content) in text.lines().enumerate() {
@@ -202,6 +198,9 @@ fn collect_text(blind: &mut BlindSpots, index: &Index, files: &BTreeSet<&str>) {
             }
             if include.is_match(content) {
                 blind.includes.push(place());
+            }
+            if path_attribute.is_match(content) {
+                blind.path_modules.push(place());
             }
         }
     }

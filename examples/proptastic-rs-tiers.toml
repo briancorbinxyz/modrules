@@ -1,0 +1,26 @@
+# proptastic-rs's test tiers (xtask/src/tiers/facts.rs and rules.rs), as a modrules tiers file.
+
+follow_traits = "test-impls"
+e2e_targets = ["proptastic::searched", "proptastic_probes::instrumented"]
+
+[banned]
+"std::process::Command" = "starts a process (std::process::Command)"
+"tokio::process" = "starts a process (tokio::process)"
+"std::net::TcpStream" = "opens a connection (std::net::TcpStream)"
+"std::net::TcpListener" = "opens a connection (std::net::TcpListener)"
+"std::net::UdpSocket" = "opens a connection (std::net::UdpSocket)"
+"std::os::unix::net" = "opens a connection (std::os::unix::net)"
+"tokio::net" = "opens a connection (tokio::net)"
+"std::thread::sleep" = "sleeps (std::thread::sleep)"
+"tokio::time::sleep" = "sleeps (tokio::time::sleep)"
+"tokio::time::sleep_until" = "sleeps (tokio::time::sleep_until)"
+
+[helpers]
+"proptastic::stuck::stuck_after" = "waits on the clock"
+
+[reviewed]
+"proptastic_files::lock::Lock::take_within" = "the lock's retry wait; each test has a folder of its own, so no other holds its lock"
+"proptastic::checker::deadline::Timer::passed" = "the deadline thread's condvar wait; the test thread never waits on it"
+
+[skip_packages]
+docs = "its integration tests keep their names and places; the xtask names them with --skips"

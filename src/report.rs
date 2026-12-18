@@ -133,6 +133,12 @@ fn print_blind(blind: &BlindSpots, show: usize) {
         at_places(&blind.macro_calls, show)
     );
     println!("  {} include!s of other files{}", blind.includes.len(), at_places(&blind.includes, show));
+    println!(
+        "  {} #[path] modules; a file that is a module of several crates is indexed for one only{}",
+        blind.path_modules.len(),
+        at_places(&blind.path_modules, show)
+    );
+    println!("  {} uses of this crate's items with no definition in the index{}", blind.undefined.len(), at_places(&blind.undefined, show));
     println!("  noted, not blind: {} calls through a trait point at the trait, not an impl;", blind.trait_calls);
     println!("    {} glob imports are resolved, and count only the names used", blind.glob_imports.len());
 }

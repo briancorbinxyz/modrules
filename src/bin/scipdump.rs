@@ -8,6 +8,11 @@ fn main() -> anyhow::Result<()> {
     for doc in &index.documents {
         if args.len() > 2 && doc.relative_path.contains(&args[2]) {
             println!("== {} occ {} sym {}", doc.relative_path, doc.occurrences.len(), doc.symbols.len());
+            for info in &doc.symbols {
+                for rel in &info.relationships {
+                    println!("rel {} -> {} impl={} ref={} def={}", info.symbol, rel.symbol, rel.is_implementation, rel.is_reference, rel.is_definition);
+                }
+            }
             for occ in &doc.occurrences {
                 println!("{:?} roles={} enc={:?} {}", occ.range, occ.symbol_roles, occ.enclosing_range, occ.symbol);
             }

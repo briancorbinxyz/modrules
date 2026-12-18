@@ -10,6 +10,8 @@ mod index;
 mod report;
 mod rules;
 mod symbol;
+mod testcode;
+mod tiers;
 
 use anyhow::{bail, Context};
 use std::path::{Path, PathBuf};
@@ -27,6 +29,7 @@ struct Options {
     show: usize,
     with_tests: bool,
     edges: bool,
+    tiers: Option<PathBuf>,
 }
 
 fn options() -> anyhow::Result<Options> {
@@ -42,6 +45,7 @@ fn options() -> anyhow::Result<Options> {
         show: 3,
         with_tests: false,
         edges: false,
+        tiers: None,
     };
     while let Some(arg) = args.next() {
         let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
@@ -53,9 +57,10 @@ fn options() -> anyhow::Result<Options> {
             "--reuse" => options.reuse = true,
             "--tests" => options.with_tests = true,
             "--edges" => options.edges = true,
+            "--tiers" => options.tiers = Some(value()?.into()),
             "--show" => options.show = value()?.parse()?,
             "-h" | "--help" => {
-                println!("usage: modrules [--rules FILE] [--package P] [--target 'lib'|'bin NAME'] [--work DIR [--reuse]] [--show N] [--tests] [--edges] [CRATE_DIR]");
+                println!("usage: modrules [--rules FILE] [--package P] [--target 'lib'|'bin NAME'] [--work DIR [--reuse]] [--show N] [--tests] [--edges] [--tiers TIERS_TOML] [CRATE_DIR]");
                 std::process::exit(0);
             }
             other if other.starts_with('-') => bail!("unknown option {other}"),
@@ -102,6 +107,15 @@ fn main() -> anyhow::Result<()> {
     let analysed_in = started.elapsed();
     let index = index::read(&scip)?;
     let diagnostics = diagnostics::parse(&std::fs::read_to_string(&diagnostics_file)?, &index.root);
+    if let Some(tier_file) = &options.tiers {
+        let tier_rules: tiers::TierRules = toml::from_str(&std::fs::read_to_string(tier_file)?)?;
+        let checked = Instant::now();
+        let test_code = testcode::regions(&index, &diagnostics);
+        let report = tiers::check(&index, &tier_rules, &test_code);
+        let broken = tiers::print(&report, options.show);
+        println!("rust-analyzer ran in {:.1} s; the tiers check in {:.1} s", analysed_in.as_secs_f64(), checked.elapsed().as_secs_f64());
+        std::process::exit(if broken > 0 { 1 } else { 0 });
+    }
     let package = rules.package.clone().or(options.package.clone());
     let target = rules.target.clone().or(options.target.clone());
     let mut broken = 0;
