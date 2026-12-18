@@ -28,6 +28,8 @@ pub struct BlindSpots {
     pub cfg_out: BTreeMap<String, Vec<Place>>,
     /// Uses rust-analyzer still resolved by path inside cfg'd-out code: seen, but not type-checked.
     pub cfg_out_uses: usize,
+    /// Uses only in `#[cfg(test)]` code, left out of the graph unless tests are asked for.
+    pub test_uses: usize,
     pub not_expanded: Vec<(Place, String)>,
     pub unresolved: Vec<(Place, String)>,
     /// Local `macro_rules!` whose bodies name crate paths, and the calls of them.
@@ -51,9 +53,10 @@ pub fn targets(index: &Index) -> BTreeSet<Target> {
     index.modules.values().flatten().map(|def| def.target.clone()).collect()
 }
 
-pub fn analyse(index: &Index, diagnostics: &[Diagnostic], target: &Target) -> Analysis {
+pub fn analyse(index: &Index, diagnostics: &[Diagnostic], target: &Target, with_tests: bool) -> Analysis {
     let files: BTreeSet<&str> = files_of(index, target);
     let cfg_out = cfg_out_regions(index, diagnostics, &files);
+    let test_code = test_regions(diagnostics, &files);
     let mut analysis = Analysis { target: target.clone(), graph: Graph::default(), outside: Vec::new(), blind: BlindSpots::default() };
     for def in index.modules.values().flatten().filter(|def| def.target == *target) {
         analysis.graph.add_module(&module_path(&def.module));
@@ -63,7 +66,14 @@ pub fn analyse(index: &Index, diagnostics: &[Diagnostic], target: &Target) -> An
         if from.target != *target || reference.to.is_module {
             continue;
         }
-        let in_cfg_out = cfg_out.iter().any(|(file, span)| *file == reference.file && span.contains(reference.pos));
+        let inside = |regions: &[(String, Span)]| regions.iter().any(|(file, span)| *file == reference.file && span.contains(reference.pos));
+        if inside(&test_code) {
+            analysis.blind.test_uses += 1;
+            if !with_tests {
+                continue;
+            }
+        }
+        let in_cfg_out = inside(&cfg_out);
         let evidence = Evidence { file: reference.file.clone(), line: reference.pos.line, item: reference.to.item.clone(), cfg_out: in_cfg_out };
         let from_path = module_path(&from.module);
         if is_trait_method(index, &reference.symbol) {
@@ -109,6 +119,18 @@ fn cfg_out_regions(index: &Index, diagnostics: &[Diagnostic], files: &BTreeSet<&
                 let analysed = definitions.iter().any(|pos: &Pos| diagnostic.span.contains(*pos));
                 (!analysed).then(|| (diagnostic.file.clone(), diagnostic.span))
             }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Code under `#[cfg(test)]`: the diagnostics run turns `cfg(test)` off, so it reports it inactive.
+fn test_regions(diagnostics: &[Diagnostic], files: &BTreeSet<&str>) -> Vec<(String, Span)> {
+    diagnostics
+        .iter()
+        .filter(|diagnostic| files.contains(diagnostic.file.as_str()))
+        .filter_map(|diagnostic| match &diagnostic.gap {
+            Gap::CfgOut(reason) if reason.contains("test is disabled") => Some((diagnostic.file.clone(), diagnostic.span)),
             _ => None,
         })
         .collect()

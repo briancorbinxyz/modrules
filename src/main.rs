@@ -25,6 +25,8 @@ struct Options {
     reuse: bool,
     rust_analyzer: String,
     show: usize,
+    with_tests: bool,
+    edges: bool,
 }
 
 fn options() -> anyhow::Result<Options> {
@@ -38,6 +40,8 @@ fn options() -> anyhow::Result<Options> {
         reuse: false,
         rust_analyzer: std::env::var("RUST_ANALYZER").unwrap_or_else(|_| "rust-analyzer".into()),
         show: 3,
+        with_tests: false,
+        edges: false,
     };
     while let Some(arg) = args.next() {
         let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
@@ -47,9 +51,11 @@ fn options() -> anyhow::Result<Options> {
             "--target" => options.target = Some(value()?),
             "--work" => options.work = value()?.into(),
             "--reuse" => options.reuse = true,
+            "--tests" => options.with_tests = true,
+            "--edges" => options.edges = true,
             "--show" => options.show = value()?.parse()?,
             "-h" | "--help" => {
-                println!("usage: modrules [--rules FILE] [--package P] [--target 'lib'|'bin NAME'] [--work DIR [--reuse]] [--show N] [CRATE_DIR]");
+                println!("usage: modrules [--rules FILE] [--package P] [--target 'lib'|'bin NAME'] [--work DIR [--reuse]] [--show N] [--tests] [--edges] [CRATE_DIR]");
                 std::process::exit(0);
             }
             other if other.starts_with('-') => bail!("unknown option {other}"),
@@ -111,8 +117,13 @@ fn main() -> anyhow::Result<()> {
         if !wanted {
             continue;
         }
-        let analysed = analysis::analyse(&index, &diagnostics, &chosen);
+        let analysed = analysis::analyse(&index, &diagnostics, &chosen, options.with_tests);
         broken += report::print(&analysed, &rules, options.show);
+        if options.edges {
+            for ((from, to), evidence) in &analysed.graph.edges {
+                println!("edge {} {from} -> {to} {}", analysed.target.label(), evidence.len());
+            }
+        }
     }
     println!(
         "rust-analyzer ran in {:.1} s; the checks in {:.1} s",

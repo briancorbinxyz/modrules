@@ -28,12 +28,13 @@ fn print_cycles(graph: &Graph, rules: &Rules, show: usize) {
     let all = graph.cycles(&checked);
     let across = |from: &str, to: &str| checked(from, to) && !parent_child(from, to);
     let without_nesting = graph.cycles(&across);
-    let in_cycles: usize = all.iter().map(Vec::len).sum();
+    let sizes = |components: &[Vec<String>]| components.iter().map(|component| component.len().to_string()).collect::<Vec<_>>().join(", ");
     println!(
-        "cycles: {} (covering {} modules); {} of them left without parent/child edges",
+        "cycles: {} groups of modules [{}]; between non-nested modules: {} groups [{}]",
         all.len(),
-        in_cycles,
-        without_nesting.len()
+        sizes(&all),
+        without_nesting.len(),
+        sizes(&without_nesting)
     );
     for (number, component) in without_nesting.iter().enumerate().take(show) {
         println!("  [{}] {} modules, not through a parent/child edge: {}", number + 1, component.len(), shorten(component, 6));
@@ -106,8 +107,17 @@ fn print_blind(blind: &BlindSpots, show: usize) {
     println!("blind spots, what this run could not see:");
     let regions: usize = blind.cfg_out.values().map(Vec::len).sum();
     println!("  {regions} #[cfg]'d-out regions not analysed (one feature set, this host's target)");
-    for (reason, at) in &blind.cfg_out {
-        println!("      {reason}: {} at {}", at.len(), places(at, show));
+    let mut reasons: Vec<(&String, &Vec<Place>)> = blind.cfg_out.iter().collect();
+    reasons.sort_by_key(|(_, at)| std::cmp::Reverse(at.len()));
+    for (reason, at) in reasons.iter().take(show + 2) {
+        println!("      off because {reason}: {} at {}", at.len(), places(at, show));
+    }
+    if reasons.len() > show + 2 {
+        let rest: usize = reasons.iter().skip(show + 2).map(|(_, at)| at.len()).sum();
+        println!("      and {rest} more, under {} other cfgs", reasons.len() - show - 2);
+    }
+    if blind.test_uses > 0 {
+        println!("  {} uses in #[cfg(test)] code are left out (--tests puts them in)", blind.test_uses);
     }
     if blind.cfg_out_uses > 0 {
         println!("    {} uses inside them were resolved by path alone and are counted, marked cfg'd-out", blind.cfg_out_uses);
