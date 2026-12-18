@@ -29,6 +29,7 @@ struct Options {
     show: usize,
     with_tests: bool,
     edges: bool,
+    all_features: bool,
     tiers: Option<PathBuf>,
 }
 
@@ -45,6 +46,7 @@ fn options() -> anyhow::Result<Options> {
         show: 3,
         with_tests: false,
         edges: false,
+        all_features: false,
         tiers: None,
     };
     while let Some(arg) = args.next() {
@@ -57,10 +59,11 @@ fn options() -> anyhow::Result<Options> {
             "--reuse" => options.reuse = true,
             "--tests" => options.with_tests = true,
             "--edges" => options.edges = true,
+            "--all-features" => options.all_features = true,
             "--tiers" => options.tiers = Some(value()?.into()),
             "--show" => options.show = value()?.parse()?,
             "-h" | "--help" => {
-                println!("usage: modrules [--rules FILE] [--package P] [--target 'lib'|'bin NAME'] [--work DIR [--reuse]] [--show N] [--tests] [--edges] [--tiers TIERS_TOML] [CRATE_DIR]");
+                println!("usage: modrules [--rules FILE] [--package P] [--target 'lib'|'bin NAME'] [--work DIR [--reuse]] [--show N] [--tests] [--edges] [--all-features] [--tiers TIERS_TOML] [CRATE_DIR]");
                 std::process::exit(0);
             }
             other if other.starts_with('-') => bail!("unknown option {other}"),
@@ -68,6 +71,21 @@ fn options() -> anyhow::Result<Options> {
         }
     }
     Ok(options)
+}
+
+/// The cargo settings `rust-analyzer scip --config-path` reads, in rust-analyzer's own config
+/// shape: none for the workspace's default features, or every feature of every package.
+fn cargo_config(all_features: bool) -> Option<&'static str> {
+    all_features.then_some(r#"{"cargo":{"features":"all"}}"#)
+}
+
+/// The arguments of the indexing run, with the cargo settings file when there is one.
+fn scip_args(out: &Path, config: Option<&Path>) -> Vec<String> {
+    let mut args = vec!["scip".to_string(), ".".to_string(), "--output".to_string(), out.to_string_lossy().to_string()];
+    if let Some(config) = config {
+        args.extend(["--config-path".to_string(), config.to_string_lossy().to_string()]);
+    }
+    args
 }
 
 fn rust_analyzer(options: &Options, args: &[&str], out: &Path) -> anyhow::Result<()> {
@@ -98,9 +116,18 @@ fn main() -> anyhow::Result<()> {
     let scip = options.work.join("index.scip");
     let diagnostics_file = options.work.join("diagnostics.txt");
     let started = Instant::now();
-    let scip_arg = scip.to_string_lossy().to_string();
+    let config = match cargo_config(options.all_features) {
+        Some(settings) => {
+            let path = options.work.join("rust-analyzer.json");
+            std::fs::write(&path, settings)?;
+            Some(path)
+        }
+        None => None,
+    };
+    let scip_args = scip_args(&scip, config.as_deref());
+    let scip_args: Vec<&str> = scip_args.iter().map(String::as_str).collect();
     std::thread::scope(|scope| -> anyhow::Result<()> {
-        let indexing = scope.spawn(|| rust_analyzer(&options, &["scip", ".", "--output", &scip_arg], &scip));
+        let indexing = scope.spawn(|| rust_analyzer(&options, &scip_args, &scip));
         rust_analyzer(&options, &["diagnostics", "."], &diagnostics_file)?;
         indexing.join().expect("the indexing thread finishes")
     })?;
@@ -131,7 +158,7 @@ fn main() -> anyhow::Result<()> {
         if !wanted {
             continue;
         }
-        let analysed = analysis::analyse(&index, &diagnostics, &chosen, options.with_tests);
+        let analysed = analysis::analyse(&index, &diagnostics, &chosen, analysis::Scope { with_tests: options.with_tests, all_features: options.all_features });
         broken += report::print(&analysed, &rules, options.show);
         if options.edges {
             for ((from, to), evidence) in &analysed.graph.edges {
@@ -148,4 +175,22 @@ fn main() -> anyhow::Result<()> {
         std::fs::remove_dir_all(&options.work).ok();
     }
     std::process::exit(if broken > 0 { 1 } else { 0 });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_features_pass_no_cargo_settings() {
+        assert_eq!(cargo_config(false), None);
+        assert_eq!(scip_args(Path::new("/w/index.scip"), None), ["scip", ".", "--output", "/w/index.scip"]);
+    }
+
+    #[test]
+    fn all_features_pass_a_cargo_settings_file_to_the_indexing_run() {
+        assert_eq!(cargo_config(true), Some(r#"{"cargo":{"features":"all"}}"#));
+        let args = scip_args(Path::new("/w/index.scip"), Some(Path::new("/w/rust-analyzer.json")));
+        assert_eq!(args, ["scip", ".", "--output", "/w/index.scip", "--config-path", "/w/rust-analyzer.json"]);
+    }
 }

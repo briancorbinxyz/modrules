@@ -7,6 +7,7 @@ use crate::symbol::{module_path, Target};
 use regex::Regex;
 use scip::types::symbol_information::Kind;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::LazyLock;
 
 /// A place in the source, one-based for printing.
 #[derive(Clone, Debug)]
@@ -34,7 +35,8 @@ pub struct BlindSpots {
     pub unresolved: Vec<(Place, String)>,
     /// Local `macro_rules!` whose bodies name crate paths, and the calls of them.
     pub macro_bodies: Vec<Place>,
-    pub macro_calls: Vec<Place>,
+    /// Each call of such a macro, with the macro's name (`connect_db!`).
+    pub macro_calls: Vec<(Place, String)>,
     /// Calls through a trait (generic or `dyn`): the edge goes to the trait, never to an impl.
     pub trait_calls: usize,
     pub glob_imports: Vec<Place>,
@@ -43,6 +45,8 @@ pub struct BlindSpots {
     pub path_modules: Vec<Place>,
     /// Uses of this crate's own items in modules the index has no definition of.
     pub undefined: Vec<Place>,
+    /// The indexing run had every feature on, so the cfg'd-out regions exclude feature-only ones.
+    pub all_features: bool,
 }
 
 pub struct Analysis {
@@ -57,11 +61,22 @@ pub fn targets(index: &Index) -> BTreeSet<Target> {
     index.modules.values().flatten().map(|def| def.target.clone()).collect()
 }
 
-pub fn analyse(index: &Index, diagnostics: &[Diagnostic], target: &Target, with_tests: bool) -> Analysis {
+/// What a run takes in: test code, and which features the indexing run turned on.
+#[derive(Clone, Copy, Default)]
+pub struct Scope {
+    pub with_tests: bool,
+    /// The indexing run had every feature on. The diagnostics run can't take features, so it
+    /// still reports code behind a feature as off; that code was analysed after all.
+    pub all_features: bool,
+}
+
+pub fn analyse(index: &Index, diagnostics: &[Diagnostic], target: &Target, scope: Scope) -> Analysis {
+    let with_tests = scope.with_tests;
     let files: BTreeSet<&str> = files_of(index, target);
-    let cfg_out = cfg_out_regions(index, diagnostics, &files);
+    let cfg_out = cfg_out_regions(index, diagnostics, &files, scope.all_features);
     let test_code = crate::testcode::regions(index, diagnostics);
-    let mut analysis = Analysis { target: target.clone(), graph: Graph::default(), outside: Vec::new(), blind: BlindSpots::default() };
+    let blind = BlindSpots { all_features: scope.all_features, ..BlindSpots::default() };
+    let mut analysis = Analysis { target: target.clone(), graph: Graph::default(), outside: Vec::new(), blind };
     for def in index.modules.values().flatten().filter(|def| def.target == *target) {
         analysis.graph.add_module(&module_path(&def.module));
     }
@@ -117,13 +132,14 @@ fn files_of<'a>(index: &'a Index, target: &Target) -> BTreeSet<&'a str> {
 
 /// Regions rust-analyzer reports inactive and indexed nothing in. The SCIP run turns `cfg(test)`
 /// on and the diagnostics run doesn't, so a region that holds definitions was analysed after all.
-fn cfg_out_regions(index: &Index, diagnostics: &[Diagnostic], files: &BTreeSet<&str>) -> Vec<(String, Span)> {
+/// With every feature on, so was a region off only because features are disabled.
+fn cfg_out_regions(index: &Index, diagnostics: &[Diagnostic], files: &BTreeSet<&str>, all_features: bool) -> Vec<(String, Span)> {
     let no_definitions = Vec::new();
     diagnostics
         .iter()
         .filter(|diagnostic| files.contains(diagnostic.file.as_str()))
         .filter_map(|diagnostic| match &diagnostic.gap {
-            Gap::CfgOut(reason) if reason != "test is disabled" => {
+            Gap::CfgOut(reason) if reason != "test is disabled" && !(all_features && only_features_off(reason)) => {
                 let definitions = index.definitions.get(&diagnostic.file).unwrap_or(&no_definitions);
                 let analysed = definitions.iter().any(|pos: &Pos| diagnostic.span.contains(*pos));
                 (!analysed).then(|| (diagnostic.file.clone(), diagnostic.span))
@@ -131,6 +147,18 @@ fn cfg_out_regions(index: &Index, diagnostics: &[Diagnostic], files: &BTreeSet<&
             _ => None,
         })
         .collect()
+}
+
+/// Whether rust-analyzer's reason for an inactive region is only that features are disabled:
+/// `feature = "a" is disabled`, or `feature = "a", feature = "b" and feature = "c" are disabled`.
+fn only_features_off(reason: &str) -> bool {
+    let Some(atoms) = reason.strip_suffix(" is disabled").or_else(|| reason.strip_suffix(" are disabled")) else {
+        return false;
+    };
+    static FEATURE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"^feature = "(?<name>[^"]*)"$"#).expect("the feature pattern compiles"));
+    let feature = &*FEATURE;
+    !atoms.contains(" enabled") && atoms.split(" and ").flat_map(|part| part.split(", ")).all(|atom| feature.is_match(atom))
 }
 
 fn is_trait_method(index: &Index, symbol: &str) -> bool {
@@ -183,7 +211,8 @@ fn collect_macros(blind: &mut BlindSpots, index: &Index, files: &BTreeSet<&str>,
     }
     for reference in index.references.iter().filter(|reference| naming.contains(reference.symbol.as_str())) {
         if files.contains(reference.file.as_str()) && !in_left_out(&reference.file, reference.pos) {
-            blind.macro_calls.push(Place { file: reference.file.clone(), line: reference.pos.line });
+            let place = Place { file: reference.file.clone(), line: reference.pos.line };
+            blind.macro_calls.push((place, format!("{}!", reference.to.item)));
         }
     }
 }
@@ -214,4 +243,24 @@ fn read_span(root: &str, file: &str, span: Span) -> String {
     let first = span.start.line as usize;
     let count = (span.end.line - span.start.line) as usize + 1;
     text.lines().skip(first).take(count).collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_region_off_only_for_features_is_feature_only() {
+        assert!(only_features_off(r#"feature = "fast" is disabled"#));
+        assert!(only_features_off(r#"feature = "a", feature = "b" and feature = "c" are disabled"#));
+    }
+
+    #[test]
+    fn a_region_off_for_a_target_or_an_enabled_feature_is_not() {
+        assert!(!only_features_off(r#"target_os = "windows" is disabled"#));
+        assert!(!only_features_off(r#"feature = "a" and unix are disabled"#));
+        assert!(!only_features_off(r#"feature = "a" is enabled"#));
+        assert!(!only_features_off(r#"feature = "std" is enabled and feature = "a" is disabled"#));
+        assert!(!only_features_off("test is disabled"));
+    }
 }

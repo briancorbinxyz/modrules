@@ -106,7 +106,12 @@ fn places(places: &[Place], show: usize) -> String {
 fn print_blind(blind: &BlindSpots, show: usize) {
     println!("blind spots, what this run could not see:");
     let regions: usize = blind.cfg_out.values().map(Vec::len).sum();
-    println!("  {regions} #[cfg]'d-out regions not analysed (one feature set, this host's target)");
+    if blind.all_features {
+        println!("  {regions} #[cfg]'d-out regions not analysed (all features on, this host's target)");
+        println!("    code off only when a feature is on (`not(feature = …)`) is not counted: the diagnostics run takes no features");
+    } else {
+        println!("  {regions} #[cfg]'d-out regions not analysed (default features, this host's target; --all-features turns every feature on)");
+    }
     let mut reasons: Vec<(&String, &Vec<Place>)> = blind.cfg_out.iter().collect();
     reasons.sort_by_key(|(_, at)| std::cmp::Reverse(at.len()));
     for (reason, at) in reasons.iter().take(show + 2) {
@@ -130,7 +135,7 @@ fn print_blind(blind: &BlindSpots, show: usize) {
         "  {} macro_rules! bodies name paths; their {} calls make uses this run cannot see{}",
         blind.macro_bodies.len(),
         blind.macro_calls.len(),
-        at_places(&blind.macro_calls, show)
+        named_places(&blind.macro_calls, show)
     );
     println!("  {} include!s of other files{}", blind.includes.len(), at_places(&blind.includes, show));
     println!(
@@ -141,6 +146,18 @@ fn print_blind(blind: &BlindSpots, show: usize) {
     println!("  {} uses of items in modules of this crate that the index lacks{}", blind.undefined.len(), at_places(&blind.undefined, show));
     println!("  noted, not blind: {} calls through a trait point at the trait, not an impl;", blind.trait_calls);
     println!("    {} glob imports are resolved, and count only the names used", blind.glob_imports.len());
+}
+
+/// Each place with the name of what is there: `connect_db! at src/domain/order.rs:17`.
+fn named_places(at: &[(Place, String)], show: usize) -> String {
+    if at.is_empty() {
+        return String::new();
+    }
+    let mut shown = at.iter().take(show).map(|(place, name)| format!("{name} at {place}")).collect::<Vec<_>>().join(", ");
+    if at.len() > show {
+        shown.push_str(", …");
+    }
+    format!(": {shown}")
 }
 
 fn at_places(at: &[Place], show: usize) -> String {
