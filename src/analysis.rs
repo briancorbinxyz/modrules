@@ -41,7 +41,7 @@ pub struct BlindSpots {
     pub includes: Vec<Place>,
     /// `#[path]` modules: a file that is a module of several crates is indexed for one of them.
     pub path_modules: Vec<Place>,
-    /// Uses of this crate's own items that have no definition in the index.
+    /// Uses of this crate's own items in modules the index has no definition of.
     pub undefined: Vec<Place>,
 }
 
@@ -86,7 +86,8 @@ pub fn analyse(index: &Index, diagnostics: &[Diagnostic], target: &Target, with_
         if in_cfg_out {
             analysis.blind.cfg_out_uses += 1;
         }
-        if reference.to.target == *target && !index.defined.contains(&reference.symbol) {
+        let module_indexed = index.modules.values().flatten().any(|def| def.target == *target && def.module == reference.to.module);
+        if reference.to.target == *target && !module_indexed {
             analysis.blind.undefined.push(Place { file: reference.file.clone(), line: reference.pos.line });
         }
         if reference.to.target == *target {
