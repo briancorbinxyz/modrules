@@ -88,6 +88,14 @@ fn scip_args(out: &Path, config: Option<&Path>) -> Vec<String> {
     args
 }
 
+/// Whether rust-analyzer's symbols name crate targets. Older rust-analyzers (Rust 1.100.0's
+/// component among them) write `layered 0.1.0 infra/db/write().`, with no `lib/` before the
+/// modules, so every module would be read as a target.
+fn names_targets(targets: &std::collections::BTreeSet<symbol::Target>) -> bool {
+    const KINDS: [&str; 6] = ["lib", "bin", "test", "example", "bench", "custom-build"];
+    targets.iter().any(|target| KINDS.contains(&target.kind.as_str()))
+}
+
 fn rust_analyzer(options: &Options, args: &[&str], out: &Path) -> anyhow::Result<()> {
     if options.reuse && out.exists() {
         return Ok(());
@@ -133,6 +141,13 @@ fn main() -> anyhow::Result<()> {
     })?;
     let analysed_in = started.elapsed();
     let index = index::read(&scip)?;
+    if !names_targets(&analysis::targets(&index)) {
+        bail!(
+            "{}'s index names no crate targets (lib/, bin/NAME/): its symbols are in an older form. \
+             modrules needs a rust-analyzer from 2026-11-23 or later; set RUST_ANALYZER to one",
+            options.rust_analyzer
+        );
+    }
     let diagnostics = diagnostics::parse(&std::fs::read_to_string(&diagnostics_file)?, &index.root);
     if let Some(tier_file) = &options.tiers {
         let tier_rules: tiers::TierRules = toml::from_str(&std::fs::read_to_string(tier_file)?)?;
@@ -180,6 +195,20 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn target(kind: &str) -> symbol::Target {
+        symbol::Target { package: "layered".into(), kind: kind.into(), name: String::new() }
+    }
+
+    #[test]
+    fn an_index_whose_symbols_name_targets_is_read() {
+        assert!(names_targets(&[target("lib"), target("test")].into()));
+    }
+
+    #[test]
+    fn an_index_in_the_older_symbol_form_is_refused() {
+        assert!(!names_targets(&[target("infra"), target("domain")].into()));
+    }
 
     #[test]
     fn default_features_pass_no_cargo_settings() {
