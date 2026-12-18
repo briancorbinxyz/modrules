@@ -1,0 +1,9 @@
+# tokio: a plausible reading, not tokio's own. The drivers and runtime on top, sync primitives below
+# them, util and loom at the bottom.
+package = "tokio"
+target = "lib"
+layers = [
+  ["crate::runtime", "crate::net", "crate::fs", "crate::process", "crate::signal", "crate::io", "crate::task", "crate::time"],
+  "crate::sync",
+  ["crate::util", "crate::loom"],
+]

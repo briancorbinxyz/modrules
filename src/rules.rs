@@ -25,9 +25,30 @@ pub struct Rules {
     #[serde(default)]
     pub ignore: Vec<String>,
     #[serde(default)]
-    pub layers: Vec<String>,
+    pub layers: Vec<Layer>,
     #[serde(default)]
     pub forbid: Vec<Forbid>,
+}
+
+/// A layer: one module, or several side by side, which may use each other.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Layer {
+    One(String),
+    Several(Vec<String>),
+}
+
+impl Layer {
+    fn modules(&self) -> Vec<&str> {
+        match self {
+            Layer::One(module) => vec![module.as_str()],
+            Layer::Several(modules) => modules.iter().map(String::as_str).collect(),
+        }
+    }
+
+    fn name(&self) -> String {
+        self.modules().join(" + ")
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,11 +96,12 @@ impl Rules {
         self.ignore.iter().any(|prefix| within(module, prefix))
     }
 
-    /// The position of the module's layer, outermost 0, by the longest layer that contains it.
+    /// The position of the module's layer, outermost 0, by the longest layer module that contains it.
     fn layer(&self, module: &str) -> Option<usize> {
         self.layers
             .iter()
             .enumerate()
+            .flat_map(|(position, layer)| layer.modules().into_iter().map(move |prefix| (position, prefix)))
             .filter(|(_, prefix)| within(module, prefix))
             .max_by_key(|(_, prefix)| prefix.len())
             .map(|(position, _)| position)
@@ -94,7 +116,8 @@ impl Rules {
             if to_layer < from_layer {
                 return Some(format!(
                     "layer {} may not use layer {}, which is above it",
-                    self.layers[from_layer], self.layers[to_layer]
+                    self.layers[from_layer].name(),
+                    self.layers[to_layer].name()
                 ));
             }
         }
@@ -116,7 +139,7 @@ mod tests {
     fn rules() -> Rules {
         toml::from_str(
             r#"
-            layers = ["crate::app", "crate::infra", "crate::domain"]
+            layers = ["crate::app", ["crate::infra", "crate::adapters"], "crate::domain"]
             [[forbid]]
             from = "crate::domain"
             to = "std::process"
@@ -129,6 +152,8 @@ mod tests {
     fn an_inner_layer_may_not_use_an_outer_one() {
         assert!(rules().broken("crate::domain::order", "crate::infra::db").is_some());
         assert!(rules().broken("crate::infra::db", "crate::domain").is_none());
+        assert!(rules().broken("crate::infra::db", "crate::adapters::web").is_none());
+        assert!(rules().broken("crate::domain", "crate::adapters::web").is_some());
     }
 
     #[test]

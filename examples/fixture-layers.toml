@@ -1,0 +1,2 @@
+# Outer layers first. A module may depend on its own layer and the ones below it.
+layers = ["crate::app", "crate::infra", "crate::domain", "crate::util"]

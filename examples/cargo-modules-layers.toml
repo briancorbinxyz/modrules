@@ -1,0 +1,5 @@
+# cargo-modules: commands above graphs and trees, those above items, items above the analyzer
+# (rust-analyzer's wrapper), with options, colours and utilities at the bottom.
+package = "cargo-modules"
+target = "lib"
+layers = ["crate::command", ["crate::graph", "crate::tree"], "crate::item", "crate::analyzer", ["crate::options", "crate::colors", "crate::utils"]]

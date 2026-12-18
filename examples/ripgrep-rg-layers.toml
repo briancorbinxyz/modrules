@@ -1,0 +1,4 @@
+# ripgrep's rg binary: argument parsing above searching, searching above haystacks, messages at the bottom.
+package = "ripgrep"
+target = "bin rg"
+layers = ["crate::flags", "crate::search", "crate::haystack", ["crate::logger", "crate::messages"]]
